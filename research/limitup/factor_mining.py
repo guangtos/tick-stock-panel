@@ -164,6 +164,13 @@ def build_features(df: pl.DataFrame) -> pl.DataFrame:
         pl.col("ao").shift(-2).over(g).alias("ao2"),
         pl.col("ac").shift(-2).over(g).alias("ac2"),
         pl.col("ac").shift(-5).over(g).alias("ac5"),
+        # T+2 跌停卖不掉：顺延到 T+3 开盘；T+3 开盘仍跌停则按 T+3 收盘
+        pl.col("ld_close").shift(-2).over(g).alias("ld2"),
+        ((pl.col("open") <= pl.col("down_limit") + 0.005) & (pl.col("high") <= pl.col("down_limit") + 0.005))
+        .shift(-2).over(g).alias("ld2_open_locked"),
+        (pl.col("open") <= pl.col("down_limit") + 0.005).shift(-3).over(g).alias("ld3_open"),
+        pl.col("ao").shift(-3).over(g).alias("ao3"),
+        pl.col("ac").shift(-3).over(g).alias("ac3"),
         # 过去形态（均不含 T 之后）
         (pl.col("ac") / pl.col("ac").shift(5).over(g) - 1).alias("ret_5d"),
         (pl.col("ac").shift(1).over(g) / pl.col("ac").shift(21).over(g) - 1).alias("ret_20d_pre"),
@@ -231,8 +238,11 @@ def build_events(p: pl.DataFrame, start: str, idx: pl.DataFrame | None) -> pl.Da
     )
     ev = ev.with_columns(
         (pl.col("o1_raw") >= pl.col("up1") - 0.005).alias("t1_open_locked"),
-        (pl.col("ao2") / pl.col("ao1") - 1 - COST).alias("ret_o2"),
-        (pl.col("ac2") / pl.col("ao1") - 1 - COST).alias("ret_c2"),
+        (pl.when(pl.col("ld2_open_locked").fill_null(False)).then(pl.col("ac3")).otherwise(pl.col("ao2"))
+         / pl.col("ao1") - 1 - COST).alias("ret_o2"),
+        (pl.when(pl.col("ld2").fill_null(False))
+         .then(pl.when(pl.col("ld3_open").fill_null(False)).then(pl.col("ac3")).otherwise(pl.col("ao3")))
+         .otherwise(pl.col("ac2")) / pl.col("ao1") - 1 - COST).alias("ret_c2"),
         (pl.col("ac5") / pl.col("ao1") - 1 - COST).alias("ret_c5"),
         # T+1 开盘价由 9:25 集合竞价决定，买入前已知，可作因子
         (pl.col("o1_raw") / pl.col("close") - 1).alias("t1_auction_gap"),
@@ -274,7 +284,7 @@ def _split_expr(name: str) -> pl.Expr:
 def factor_columns(ev: pl.DataFrame) -> list[str]:
     skip = {"ts_code", "trade_date", "open", "high", "low", "close", "pre_close", "vol", "amount",
             "adj_factor", "up_limit", "down_limit", "ac", "ao", "ah", "al", "lu_close", "lu_touch",
-            "ld_close", "age_bars", "_grp", "r1", "o1_raw", "up1", "d1", "ao1", "ao2", "ac2", "ac5",
+            "ld_close", "age_bars", "_grp", "r1", "o1_raw", "up1", "d1", "ao1", "ao2", "ac2", "ac5", "ao3", "ac3", "ld2", "ld2_open_locked", "ld3_open",
             "t1_open_locked", "year", "list_date", "industry", "circ_mv", *LABELS}
     return [c for c, t in ev.schema.items() if c not in skip and t.is_numeric()]
 
@@ -324,7 +334,7 @@ def summarize(q: pl.DataFrame, ev: pl.DataFrame) -> pl.DataFrame:
         df = df.with_columns(
             (pl.col("train_spread").sign() == pl.col("valid_spread").sign()).alias("valid_same_sign"),
             (pl.col("train_spread").sign() == pl.col("test_spread").sign()).alias("test_same_sign"),
-        ).sort(pl.col("train_t").abs(), descending=True)
+        ).sort(pl.col("train_t").abs(), descending=True, nulls_last=True)
     return df
 
 
