@@ -234,7 +234,8 @@ def build_events(p: pl.DataFrame, start: str, idx: pl.DataFrame | None) -> pl.Da
         (pl.col("ao2") / pl.col("ao1") - 1 - COST).alias("ret_o2"),
         (pl.col("ac2") / pl.col("ao1") - 1 - COST).alias("ret_c2"),
         (pl.col("ac5") / pl.col("ao1") - 1 - COST).alias("ret_c5"),
-        (pl.col("o1_raw") / pl.col("close") - 1).alias("t1_gap"),  # 仅用于描述，非因子
+        # T+1 开盘价由 9:25 集合竞价决定，买入前已知，可作因子
+        (pl.col("o1_raw") / pl.col("close") - 1).alias("t1_auction_gap"),
         pl.col("trade_date").dt.year().alias("year"),
         pl.col("trade_date").dt.weekday().alias("weekday"),
         pl.col("one_word").cast(pl.Int8),
@@ -244,6 +245,22 @@ def build_events(p: pl.DataFrame, start: str, idx: pl.DataFrame | None) -> pl.Da
     )
     if idx is not None:
         ev = ev.join(idx, on="trade_date", how="left")
+    return ev
+
+
+def add_auction(ev: pl.DataFrame, root: Path) -> pl.DataFrame:
+    """T+1 精确开盘竞价（Tushare stk_auction，2025-01-16 起）。没有数据时为空，因子自动被跳过。"""
+    au = _scan(root, "auction_live")
+    if au is None:
+        return ev
+    names = au.collect_schema().names()
+    cols = [c for c in ["vol", "amount", "turnover_rate", "volume_ratio"] if c in names]
+    au = au.select("ts_code", "trade_date", *cols).with_columns(_date()).collect()
+    au = au.rename({"trade_date": "d1", **{c: f"t1_auc_{c}" for c in cols}})
+    ev = ev.join(au, on=["ts_code", "d1"], how="left")
+    if "t1_auc_amount" in ev.columns:
+        # 竞价额 / T 日成交额（Tushare 日线 amount 单位千元，竞价 amount 单位元）
+        ev = ev.with_columns((pl.col("t1_auc_amount") / (pl.col("amount") * 1000)).alias("t1_auc_amt_ratio"))
     return ev
 
 
@@ -258,7 +275,7 @@ def factor_columns(ev: pl.DataFrame) -> list[str]:
     skip = {"ts_code", "trade_date", "open", "high", "low", "close", "pre_close", "vol", "amount",
             "adj_factor", "up_limit", "down_limit", "ac", "ao", "ah", "al", "lu_close", "lu_touch",
             "ld_close", "age_bars", "_grp", "r1", "o1_raw", "up1", "d1", "ao1", "ao2", "ac2", "ac5",
-            "t1_open_locked", "t1_gap", "year", "list_date", "industry", "circ_mv", *LABELS}
+            "t1_open_locked", "year", "list_date", "industry", "circ_mv", *LABELS}
     return [c for c, t in ev.schema.items() if c not in skip and t.is_numeric()]
 
 
@@ -266,7 +283,7 @@ def quintiles(ev: pl.DataFrame, factors: list[str]) -> pl.DataFrame:
     rows = []
     for f in factors:
         sub = ev.filter(pl.col(f).is_not_null() & pl.col(f).is_finite())
-        if sub.height < 500:
+        if sub.height < 500 or sub["year"].n_unique() < 2:
             continue
         # 按年内分位分组，避免不同年代因子水平漂移
         sub = sub.with_columns(
@@ -386,7 +403,7 @@ def main() -> None:
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     panel = build_features(load_panel(a.data, a.start))
-    ev_all = build_events(panel, a.start, load_index(a.data))
+    ev_all = add_auction(build_events(panel, a.start, load_index(a.data)), a.data)
     ev_all.write_parquet(a.out / "events.parquet")
     ev = ev_all.filter(~pl.col("t1_open_locked") & pl.col(MAIN_LABEL).is_not_null())
     print(f"涨停事件 {ev_all.height}，可买入 {ev.height}")
