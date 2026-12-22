@@ -111,8 +111,15 @@ def evaluate(ev: pl.DataFrame, label: str, factors: list[str], out: Path) -> dic
     fm.MAIN_LABEL = label
     fm.LABELS = [label]
     sub = ev.filter(pl.col(label).is_not_null() & pl.col(label).is_finite())
+    rec = {"setup": label, "n": sub.height}
+    for s in fm.SPLITS:
+        x = sub.filter(fm._split_expr(s))
+        rec[f"{s}_mean"] = x[label].mean()
+        rec[f"{s}_median"] = x[label].median()
+        yearly = x.group_by("year").agg(pl.col(label).mean())[label]
+        rec[f"{s}_year_pos"] = (yearly > 0).mean() if yearly.len() else None
     if sub.height < 1000:
-        return {"setup": label, "n": sub.height}
+        return rec
     q = fm.quintiles(sub, factors)
     summ = fm.summarize(q, sub)
     d = out / label
@@ -121,13 +128,6 @@ def evaluate(ev: pl.DataFrame, label: str, factors: list[str], out: Path) -> dic
     summ.write_csv(d / "factor_summary.csv")
     rules = fm.rule_search(sub, summ)
     rules.write_csv(d / "rule_search.csv")
-    rec = {"setup": label, "n": sub.height}
-    for s in fm.SPLITS:
-        x = sub.filter(fm._split_expr(s))
-        rec[f"{s}_mean"] = x[label].mean()
-        rec[f"{s}_median"] = x[label].median()
-        yearly = x.group_by("year").agg(pl.col(label).mean())[label]
-        rec[f"{s}_year_pos"] = (yearly > 0).mean() if yearly.len() else None
     stable = summ.filter((pl.col("train_t").abs() >= 2) & pl.col("valid_same_sign") & pl.col("test_same_sign")) \
         if "valid_same_sign" in summ.columns else summ.head(0)
     rec["stable_factors"] = stable.height
