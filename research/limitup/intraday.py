@@ -54,7 +54,7 @@ PREV_MKT = ["mkt_lu_cnt", "mkt_ld_cnt", "mkt_multi_board_cnt", "mkt_max_boards",
 # ---------------------------------------------------------------- 分钟线
 
 def load_minutes(root: Path, keys: pl.DataFrame) -> pl.DataFrame:
-    files = [f for f in root.rglob("*.parquet")]
+    files = [f for f in root.rglob("*.parquet") if "_parts" not in f.parts]  # 只读合并后的 year= 文件
     if not files:
         raise SystemExit(f"找不到分钟线：{root}")
     lf = pl.concat([pl.scan_parquet(f) for f in files], how="diagonal_relaxed")
@@ -75,11 +75,16 @@ def intraday_t(m: pl.DataFrame, ev: pl.DataFrame) -> pl.DataFrame:
     up = pl.col("up_limit")
     x = x.with_columns((pl.col("high") >= up - EPS).alias("touch"), (pl.col("low") < up - EPS).alias("below"))
     g = ["ts_code", "trade_date"]
-    first = x.filter("touch").group_by(g).agg(pl.col("bar").min().alias("touch_bar"))
+    # 2023 年起分钟高价不完整：日线触板但分钟线看不到的，取分钟最高价那根作为触板时点并标记
+    first = x.group_by(g).agg(
+        pl.col("bar").filter(pl.col("touch")).min().alias("_tb"),
+        pl.col("bar").sort_by(pl.col("high"), descending=True).first().alias("_hb"),
+    ).with_columns(pl.coalesce("_tb", "_hb").alias("touch_bar"),
+                   pl.col("_tb").is_null().cast(pl.Int8).alias("touch_inferred")).drop("_tb", "_hb")
     x = x.join(first, on=g, how="inner")
     # 首次开板：触板那根收盘没封住算当根开板，否则是之后第一根最低价低于涨停价的
     x = x.with_columns(
-        ((pl.col("bar") == pl.col("touch_bar")) & (pl.col("close") < up - EPS)
+        ((pl.col("bar") == pl.col("touch_bar")) & ((pl.col("close") < up - EPS) | (pl.col("touch_inferred") == 1))
          | (pl.col("bar") > pl.col("touch_bar")) & pl.col("below")).alias("is_open"))
     op = x.filter("is_open").group_by(g).agg(pl.col("bar").min().alias("open_bar"))
     x = x.join(op, on=g, how="left")
@@ -87,10 +92,12 @@ def intraday_t(m: pl.DataFrame, ev: pl.DataFrame) -> pl.DataFrame:
         pl.col("bar").min().alias("reseal_bar"))
     x = x.join(rs, on=g, how="left")
     aggs = [
-        pl.col("touch_bar").first(), pl.col("open_bar").first(), pl.col("reseal_bar").first(),
-        # 买入后是否又开板（保守成交口径）
-        (pl.col("below") & (pl.col("bar") > pl.col("touch_bar"))).any().alias("opened_after_touch"),
-        (pl.col("below") & (pl.col("bar") > pl.col("reseal_bar"))).any().alias("opened_after_reseal"),
+        pl.col("touch_bar").first(), pl.col("touch_inferred").first(),
+        pl.col("open_bar").first(), pl.col("reseal_bar").first(),
+        # 买入后是否又开板（保守成交口径）：触板那根收盘没封住也算
+        pl.col("open_bar").first().is_not_null().alias("opened_after_touch"),
+        ((pl.col("below") & (pl.col("bar") > pl.col("reseal_bar")))
+         | ((pl.col("bar") == pl.col("reseal_bar")) & (pl.col("close") < up - EPS))).any().alias("opened_after_reseal"),
         # 买入前特征（首次触板之前的 K 线）
         pl.col("volume").filter(pl.col("bar") < pl.col("touch_bar")).sum().alias("_vol_pre"),
         pl.col("amount").filter(pl.col("bar") < pl.col("touch_bar")).sum().alias("amt_pre_touch"),
