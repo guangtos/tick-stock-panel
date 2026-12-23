@@ -53,8 +53,11 @@ PREV_MKT = ["mkt_lu_cnt", "mkt_ld_cnt", "mkt_multi_board_cnt", "mkt_max_boards",
 
 # ---------------------------------------------------------------- 分钟线
 
+INCLUDE_PARTS = False
+
+
 def load_minutes(root: Path, keys: pl.DataFrame) -> pl.DataFrame:
-    files = [f for f in root.rglob("*.parquet") if "_parts" not in f.parts]  # 只读合并后的 year= 文件
+    files = [f for f in root.rglob("*.parquet") if INCLUDE_PARTS or "_parts" not in f.parts]
     if not files:
         raise SystemExit(f"找不到分钟线：{root}")
     lf = pl.concat([pl.scan_parquet(f) for f in files], how="diagonal_relaxed")
@@ -226,11 +229,20 @@ INTRA_RESEAL = ["reseal_dip_depth", "reseal_wait_min", "first_seal_min",
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", type=Path, required=True)
-    ap.add_argument("--minute", type=Path, required=True)
+    ap.add_argument("--minute", type=Path, required=True,
+                    help="分钟线根目录；默认只读 year= 合并文件，加 --include-parts 可直接读 _parts 分片")
+    ap.add_argument("--include-parts", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--splits", default="2020-01-01,2022-12-31,2023-12-31",
+                    help="训练起点,训练终点,验证终点；之后为测试段。数据不全时可改，如 2023-01-01,2023-12-31,2024-12-31")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
+    s0, s1, s2 = a.splits.split(",")
+    nxt = lambda d: str(np.datetime64(d) + np.timedelta64(1, "D"))
+    SPLITS.update({"train": (s0, s1), "valid": (nxt(s1), s2), "test": (nxt(s2), "2099-12-31")})
     fm.SPLITS = SPLITS
+    global INCLUDE_PARTS
+    INCLUDE_PARTS = a.include_parts
     ev = build(a.data, a.minute)
     ev.drop([c for c in ev.columns if c.startswith("_")]).write_parquet(a.out / "events_intraday.parquet")
     prev = [c for c in ev.columns if c.startswith("p_")]
@@ -248,7 +260,7 @@ def main() -> None:
     res = pl.DataFrame(recs).sort("test_mean", descending=True, nulls_last=True)
     res.write_csv(a.out / "intraday_summary.csv")
     lines = ["# 涨停盘中买点比较（5 分钟线，2020 起）", "",
-             f"事件数：{ev.height}；训练 2020–22 / 验证 2023 / 测试 2024 起；成本 {COST:.2%}", "",
+             f"事件数：{ev.height}；分段 {SPLITS}；成本 {COST:.2%}", "",
              f"成交率（占触板事件）：{ {k: round(v, 4) for k, v in fills.items()} }", "",
              "均值为扣成本后的每笔收益。_opt 乐观（触板即成交），_cons 保守（封死的板视为买不到）。", "",
              fm._md(res)]
