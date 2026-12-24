@@ -164,9 +164,10 @@ def build(data: Path, minute: Path) -> pl.DataFrame:
            pl.col("trade_date").shift(-1).over(g).alias("d1"),
            pl.col("adj_factor").shift(-1).over(g).alias("af1")]
     )
+    panel = fm.add_next_trading_day(panel).sort("_row")  # join 不保证行序，forward_arrays 依赖 _row 与行号一致
     ev = panel.filter(pl.col("lu_touch") & (pl.col("trade_date") >= pl.lit(START).str.strptime(pl.Date))
                       & (pl.col("age_bars") >= 20) & pl.col("d1").is_not_null()
-                      & ((pl.col("d1") - pl.col("trade_date")).dt.total_days() <= 10))
+                      & (pl.col("d1") == pl.col("mkt_next_day")))
     keys = pl.concat([ev.select("ts_code", "trade_date"), ev.select("ts_code", pl.col("d1").alias("trade_date"))])
     m = load_minutes(minute, keys.unique())
     r = intraday_t(m, ev)

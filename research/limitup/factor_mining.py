@@ -228,13 +228,20 @@ def build_features(df: pl.DataFrame) -> pl.DataFrame:
     return p
 
 
+def add_next_trading_day(p: pl.DataFrame) -> pl.DataFrame:
+    cal = p.select(pl.col("trade_date").unique().sort())
+    cal = cal.with_columns(pl.col("trade_date").shift(-1).alias("mkt_next_day"))
+    return p.join(cal, on="trade_date", how="left")
+
+
 def build_events(p: pl.DataFrame, start: str, idx: pl.DataFrame | None) -> pl.DataFrame:
+    p = add_next_trading_day(p)
     ev = p.filter(
         pl.col("lu_close")
         & (pl.col("trade_date") >= pl.lit(start).str.strptime(pl.Date))
         & (pl.col("age_bars") >= 20)  # 剔除新股上市初期
         & pl.col("o1_raw").is_not_null()
-        & ((pl.col("d1") - pl.col("trade_date")).dt.total_days() <= 10)  # T+1 不能是长期停牌后
+        & (pl.col("d1") == pl.col("mkt_next_day"))  # T+1 必须是全市场下一交易日（排除停牌，长假不受影响）
     )
     ev = ev.with_columns(
         (pl.col("o1_raw") >= pl.col("up1") - 0.005).alias("t1_open_locked"),
@@ -285,7 +292,7 @@ def factor_columns(ev: pl.DataFrame) -> list[str]:
     skip = {"ts_code", "trade_date", "open", "high", "low", "close", "pre_close", "vol", "amount",
             "adj_factor", "up_limit", "down_limit", "ac", "ao", "ah", "al", "lu_close", "lu_touch",
             "ld_close", "age_bars", "_grp", "r1", "o1_raw", "up1", "d1", "ao1", "ao2", "ac2", "ac5", "ao3", "ac3", "ld2", "ld2_open_locked", "ld3_open",
-            "t1_open_locked", "year", "list_date", "industry", "circ_mv", *LABELS}
+            "t1_open_locked", "mkt_next_day", "year", "list_date", "industry", "circ_mv", *LABELS}
     return [c for c, t in ev.schema.items() if c not in skip and t.is_numeric()]
 
 
